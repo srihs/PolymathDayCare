@@ -15,4 +15,5 @@ lint rule.
 
 | Date | Commit | Type | What looked right but was not | What I did | Durable |
 | --- | --- | --- | --- | --- | --- |
+| 2026-12-08 | b9c7fd5 | scope | The previous fix only suppressed the contradictory day lines, so the invoice showed "Extra Charges - October 3,625.00" with no breakdown underneath at all. | Sent a screenshot of the memo search result and said the breakdown of the extra charges has to be shown, not hidden. | no |
 | 2026-12-08 | 3fcc89f | correctness | Imported November memos billed the right extra-hours amount but printed a day-by-day list recomputed from attendance that contradicted it: D218's invoice showed one day at 425.00 beneath a 3,625.00 charge, and 50 of 270 live memos printed a contradictory or missing list. | Checked D218's November invoice against the source spreadsheet, said the October extra hours were not applied, and asked for the safest fix given the live database had moved past November. | no |
