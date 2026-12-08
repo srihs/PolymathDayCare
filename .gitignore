@@ -178,3 +178,6 @@ docs/FINANCE_REPORTS_IMPLEMENTATION_PLAN.md
 *.xlsm
 *.xlsb
 ~$*.xlsx
+
+# Extracted billing data (child names, dates, amounts) - never commit
+extra_days*.json
