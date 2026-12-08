@@ -140,6 +140,16 @@ def main():
                        month_type="PREVIOUS")
                .select_related("memo", "memo__child"))
 
+    if not details.exists():
+        months = (InvoiceMemoDetail.objects
+                  .filter(month_type="PREVIOUS")
+                  .values_list("memo__memo_month", "memo__memo_year")
+                  .distinct().order_by("memo__memo_year", "memo__memo_month"))
+        have = ", ".join(f"{m:02d}/{y}" for m, y in months) or "none"
+        sys.exit(f"No memos found for {args.month:02d}/{args.year} - nothing to do.\n"
+                 f"Memos exist for: {have}\n"
+                 f"(check --month and --year; a wrapped command line can cut the year short)")
+
     updated = already = no_source = mismatched = no_charge = wrong_child = 0
     with transaction.atomic():
         for detail in details.order_by("memo__memo_code"):
