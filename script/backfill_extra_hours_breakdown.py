@@ -17,9 +17,14 @@ WHAT IT CHANGES
     detail row. No charge, balance or total is touched: a memo is skipped
     unless the day lines add up to the extra-hours charge already stored on it.
 
-INPUT
-    A JSON file of day lines keyed by admission number:
-        {"D218": {"total": 3625.0,
+WHERE THE DAY LINES COME FROM
+    --from-calculation  the system's own attendance calculation. Nothing to
+        copy to the server, but it only helps where the calculation agrees
+        with what was invoiced - check the package end times first, since a
+        package ending inside a rate slot is charged nothing for that slot.
+    a JSON file   the lines as they were invoiced, from the billing workbook
+        via extract_extra_hours_from_workbook.py:
+        {"D218": {"total": 3625.0, "name": "Ositha Ranudhaya D218",
                   "days": [{"date": "2026-10-02", "time_out": "19:04",
                             "charges": 825.0}, ...]}}
 
@@ -29,10 +34,15 @@ SAFETY
     * Re-running is safe: a memo already holding the right lines is left alone.
 
 USAGE (inside the web/app container):
+    # from the system's own calculation - no file needed
+    docker exec <web-container> python /app/script/backfill_extra_hours_breakdown.py \
+        --from-calculation --month 11 --year 2026              # dry-run
+    docker exec <web-container> python /app/script/backfill_extra_hours_breakdown.py \
+        --from-calculation --month 11 --year 2026 --apply      # execute
+
+    # or from the invoiced lines in the workbook
     docker exec <web-container> python /app/script/backfill_extra_hours_breakdown.py \
         /tmp/extra_days.json --month 11 --year 2026            # dry-run
-    docker exec <web-container> python /app/script/backfill_extra_hours_breakdown.py \
-        /tmp/extra_days.json --month 11 --year 2026 --apply    # execute
 """
 
 import argparse
@@ -58,12 +68,21 @@ from core.models import InvoiceMemoDetail  # noqa: E402
 
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("day_lines", help="JSON file of day lines, keyed by admission number")
+    p.add_argument("day_lines", nargs="?",
+                   help="JSON file of day lines, keyed by admission number "
+                        "(omit when using --from-calculation)")
+    p.add_argument("--from-calculation", action="store_true",
+                   help="take the day lines from the system's own attendance "
+                        "calculation instead of a workbook, writing them only "
+                        "where they add up to the charge already on the memo")
     p.add_argument("--month", type=int, required=True, help="memo month, e.g. 11")
     p.add_argument("--year", type=int, required=True, help="memo year, e.g. 2026")
     p.add_argument("--apply", action="store_true", help="write the changes")
     p.add_argument("--user", default="breakdown-backfill", help="value for user_updated")
-    return p.parse_args()
+    args = p.parse_args()
+    if not args.from_calculation and not args.day_lines:
+        p.error("give a day-lines JSON file, or use --from-calculation")
+    return args
 
 
 def adm_key(admission_number):
@@ -97,10 +116,21 @@ def names_agree(child, sheet_name):
     return False
 
 
+def calculated_rows(child, month, year):
+    """The system's own day lines for that child's month, and their total."""
+    from core import views  # imported here so the workbook mode needs no views
+
+    data = views.fetch_detailed_charges_breakdown(child.id, month, year)
+    rows = (data or {}).get("extra_hours", {}).get("breakdown", []) or []
+    return rows, round(sum(float(r.get("charges") or 0) for r in rows), 2)
+
+
 def main():
     args = parse_args()
-    with open(args.day_lines, encoding="utf-8") as f:
-        source = json.load(f)
+    source = {}
+    if args.day_lines:
+        with open(args.day_lines, encoding="utf-8") as f:
+            source = json.load(f)
 
     print("MODE:", "APPLY (changes WILL be committed)" if args.apply else "DRY-RUN (no changes)")
     print(f"memos: {args.month:02d}/{args.year}   day-line records: {len(source)}\n")
@@ -122,24 +152,44 @@ def main():
             if charge == 0:
                 no_charge += 1
                 continue
-            if not entry:
-                no_source += 1
-                print(f"  {label} no day lines in the workbook for a charge of {charge:,.2f}")
-                continue
-            if abs(float(entry["total"]) - charge) > 0.01:
-                mismatched += 1
-                print(f"  {label} workbook {float(entry['total']):,.2f} != memo {charge:,.2f} - left alone")
-                continue
-            sheet_name = entry.get("name") or entry.get("sheet") or ""
-            if not names_agree(child, sheet_name):
-                wrong_child += 1
-                print(f"  {label} {child.child_first_name} {child.child_last_name}"
-                      f" does NOT match sheet {sheet_name!r} - left alone")
-                continue
+
+            if args.from_calculation:
+                # The system's own day lines, kept only when they reproduce the
+                # charge that was invoiced. Nothing is taken on trust.
+                day_rows, day_total = calculated_rows(
+                    child, detail.actual_month or args.month - 1,
+                    detail.actual_year or args.year)
+                if not day_rows:
+                    no_source += 1
+                    print(f"  {label} the calculation finds no chargeable day "
+                          f"for a charge of {charge:,.2f}")
+                    continue
+                if abs(day_total - charge) > 0.01:
+                    mismatched += 1
+                    print(f"  {label} calculated {day_total:,.2f} != memo {charge:,.2f} - left alone")
+                    continue
+                source_name = "attendance calculation"
+            else:
+                if not entry:
+                    no_source += 1
+                    print(f"  {label} no day lines in the workbook for a charge of {charge:,.2f}")
+                    continue
+                if abs(float(entry["total"]) - charge) > 0.01:
+                    mismatched += 1
+                    print(f"  {label} workbook {float(entry['total']):,.2f} != memo {charge:,.2f} - left alone")
+                    continue
+                sheet_name = entry.get("name") or entry.get("sheet") or ""
+                if not names_agree(child, sheet_name):
+                    wrong_child += 1
+                    print(f"  {label} {child.child_first_name} {child.child_last_name}"
+                          f" does NOT match sheet {sheet_name!r} - left alone")
+                    continue
+                day_rows = entry["days"]
+                source_name = "invoice workbook"
 
             stored = (detail.calculation_details or {}).get("extra_hours_breakdown") or []
             stored_total = round(sum(float(r.get("charges") or 0) for r in stored), 2)
-            if len(stored) == len(entry["days"]) and abs(stored_total - charge) <= 0.01:
+            if len(stored) == len(day_rows) and abs(stored_total - charge) <= 0.01:
                 already += 1
                 continue
 
@@ -148,18 +198,19 @@ def main():
                     "date": d["date"],
                     "time_out": d.get("time_out", ""),
                     "charges": float(d["charges"]),
-                    "extra_hours_display": "",
-                    "source": "invoice workbook",
+                    "extra_hours_display": d.get("extra_hours_display", ""),
+                    "applied_rates": d.get("applied_rates", []),
+                    "source": source_name,
                 }
-                for d in entry["days"]
+                for d in day_rows
             ]
             updated += 1
             print(f"  {label} {len(stored)} stored row(s) ({stored_total:,.2f})"
-                  f" -> {len(rows)} invoiced row(s) ({charge:,.2f})")
+                  f" -> {len(rows)} row(s) from the {source_name} ({charge:,.2f})")
             if args.apply:
                 cd = dict(detail.calculation_details or {})
                 cd["extra_hours_breakdown"] = rows
-                cd["extra_hours_breakdown_source"] = "invoice workbook"
+                cd["extra_hours_breakdown_source"] = source_name
                 detail.calculation_details = cd
                 detail.user_updated = args.user
                 detail.save(update_fields=["calculation_details", "user_updated", "date_updated"])
@@ -167,9 +218,10 @@ def main():
         if not args.apply:
             transaction.set_rollback(True)
 
+    src = "calculation" if args.from_calculation else "workbook"
     print(f"\n  to update          : {updated}")
     print(f"  already correct    : {already}")
-    print(f"  no workbook lines  : {no_source}")
+    print(f"  no {src} day lines{'':<4}: {no_source}")
     print(f"  totals disagree    : {mismatched}")
     print(f"  name does not match: {wrong_child}")
     print(f"  no extra-hours fee : {no_charge}")
