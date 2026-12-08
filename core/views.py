@@ -14944,6 +14944,26 @@ def _last_receipt_note(*months):
     return f" (RN {number} paid in {paid_month})"
 
 
+def _reconciled_day_rows(rows, billed_amount):
+    """
+    Per-day lines for an invoice charge, but only when they add up to what was
+    actually billed.
+
+    The stored day rows are recalculated from attendance, while the charge on a
+    manually entered memo is whatever was typed in. When a rate slot is missed
+    (a package whose end time falls inside a slot) or attendance is incomplete,
+    the two disagree, and printing the rows under the charge shows a parent a
+    list that contradicts the amount they are asked to pay. In that case show
+    the charge alone.
+    """
+    if not rows:
+        return []
+    total = sum(float(r.get("charges") or 0) for r in rows)
+    if abs(total - float(billed_amount or 0)) > 0.01:
+        return []
+    return rows
+
+
 def build_memo_invoice(memo_data):
     """
     Build the parent-facing "Daycare Invoice" (the format the centre uses):
@@ -14997,26 +15017,34 @@ def build_memo_invoice(memo_data):
     add_line(f"Monthly Package fee - {cur_name}", cur_fee)
 
     if prev_extra:
+        rows = [
+            i
+            for i in previous.get("extra_hours_breakdown_list") or []
+            if i.get("type") != "manual_summary"
+        ]
         details = [
             {
                 "date": _invoice_date(i.get("date")),
                 "time": _invoice_time(i.get("time_out")),
                 "amount": _invoice_day_amount(i.get("charges")),
             }
-            for i in previous.get("extra_hours_breakdown_list") or []
-            if i.get("type") != "manual_summary"
+            for i in _reconciled_day_rows(rows, prev_extra)
         ]
         add_line(f"Extra Charges - {prev_name}", prev_extra, details, "extra")
 
     if prev_holiday:
+        rows = [
+            i
+            for i in previous.get("holiday_breakdown_list") or []
+            if i.get("type") not in ("manual_summary", "converted_from_manual")
+        ]
         details = [
             {
                 "date": _invoice_date(i.get("date")),
                 "time": i.get("holiday_name", "Holiday"),
                 "amount": _invoice_day_amount(i.get("charges")),
             }
-            for i in previous.get("holiday_breakdown_list") or []
-            if i.get("type") not in ("manual_summary", "converted_from_manual")
+            for i in _reconciled_day_rows(rows, prev_holiday)
         ]
         add_line(f"Holiday Charges - {prev_name}", prev_holiday, details, "holiday")
 
