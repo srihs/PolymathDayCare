@@ -36,6 +36,7 @@ USAGE (inside the web/app container):
 """
 
 import argparse
+import difflib
 import json
 import os
 import re
@@ -67,8 +68,33 @@ def parse_args():
 
 def adm_key(admission_number):
     """D0218 and D218 are the same child."""
-    digits = re.sub(r"\D", "", admission_number or "")
+    digits = re.sub(r"[^0-9]", "", admission_number or "")
     return f"D{int(digits)}" if digits else None
+
+
+def names_agree(child, sheet_name):
+    """
+    Does this workbook sheet really belong to this child?
+
+    Excel cuts a tab name at 31 characters, which can shorten an admission
+    number into a different child's ("... Edirisooriya D611" -> "D6"), and the
+    amounts can coincide, so the admission number alone is not proof. Spelling
+    varies between the workbook and the register (Ositha/Oshitha,
+    Duyana/Dyuyana), so compare loosely and let a human see anything doubtful.
+    """
+    if not sheet_name:
+        return False
+    full = f"{child.child_first_name or ''} {child.child_last_name or ''}"
+    ours = {w for w in re.findall(r"[a-z]{3,}", full.lower())}
+    theirs = {w for w in re.findall(r"[a-z]{3,}", sheet_name.lower())}
+    if ours & theirs:
+        return True
+    # No word in common: allow a near-miss spelling of any single name part.
+    for a in ours:
+        for b in theirs:
+            if difflib.SequenceMatcher(None, a, b).ratio() >= 0.75:
+                return True
+    return False
 
 
 def main():
@@ -84,7 +110,7 @@ def main():
                        month_type="PREVIOUS")
                .select_related("memo", "memo__child"))
 
-    updated = already = no_source = mismatched = no_charge = 0
+    updated = already = no_source = mismatched = no_charge = wrong_child = 0
     with transaction.atomic():
         for detail in details.order_by("memo__memo_code"):
             child = detail.memo.child
@@ -103,6 +129,12 @@ def main():
             if abs(float(entry["total"]) - charge) > 0.01:
                 mismatched += 1
                 print(f"  {label} workbook {float(entry['total']):,.2f} != memo {charge:,.2f} - left alone")
+                continue
+            sheet_name = entry.get("name") or entry.get("sheet") or ""
+            if not names_agree(child, sheet_name):
+                wrong_child += 1
+                print(f"  {label} {child.child_first_name} {child.child_last_name}"
+                      f" does NOT match sheet {sheet_name!r} - left alone")
                 continue
 
             stored = (detail.calculation_details or {}).get("extra_hours_breakdown") or []
@@ -139,6 +171,7 @@ def main():
     print(f"  already correct    : {already}")
     print(f"  no workbook lines  : {no_source}")
     print(f"  totals disagree    : {mismatched}")
+    print(f"  name does not match: {wrong_child}")
     print(f"  no extra-hours fee : {no_charge}")
     if not args.apply:
         print("\nDRY-RUN complete. Re-run with --apply to write.")

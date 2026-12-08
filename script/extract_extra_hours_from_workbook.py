@@ -94,13 +94,34 @@ def day_time(v):
     return f"{hh:02d}:{mm:02d}" if 0 <= hh < 24 and 0 <= mm < 60 else ""
 
 
+def sheet_name_cell(ws):
+    """The 'Name' value printed on the invoice - the full, untruncated name."""
+    for row in ws.iter_rows(max_row=14):
+        for c in row:
+            if isinstance(c.value, str) and c.value.strip().lower() == "name":
+                for cc in range(c.column + 1, c.column + 6):
+                    v = ws.cell(row=c.row, column=cc).value
+                    if v is not None and str(v).strip():
+                        return str(v).strip()
+    return ""
+
+
 wb = openpyxl.load_workbook(PATH, data_only=True)
 out, skipped = {}, []
 
 for tab in wb.sheetnames:
     ws = wb[tab]
-    adm = re.search(r"\bD\s?0*(\d{1,4})\b", tab)
-    if not adm or tab == "Example":
+    if tab == "Example":
+        continue
+    # Excel truncates a tab name at 31 characters, which can cut an admission
+    # number short ("... Edirisooriya D611" -> "... Edirisooriya D6") and point
+    # at a different real child. The Name cell inside the sheet is not cut, so
+    # prefer it, and carry both plus the name so the backfill can check.
+    tab_adm = re.search(r"\bD\s?0*(\d{1,4})\b", tab)
+    name_cell = sheet_name_cell(ws)
+    cell_adm = re.search(r"\(?\bD\s?0*(\d{1,4})\)?", name_cell or "")
+    adm = cell_adm or tab_adm
+    if not adm:
         continue
     labels, amount_cols = {}, []
     for row in ws.iter_rows():
@@ -152,12 +173,27 @@ for tab in wb.sheetnames:
         continue
     if key in out and out[key]["total"] != total:
         skipped.append(f"{tab}: duplicate sheet for {key} with a different total")
-    out[key] = {"total": total, "days": days, "sheet": tab}
+    out[key] = {
+        "total": total,
+        "days": days,
+        "sheet": tab,
+        "name": name_cell or tab,  # checked against the child before writing
+    }
 
 with open(OUT, "w", encoding="utf-8") as f:
     json.dump(out, f, indent=1)
 
-print(f"sheets with usable October day lines: {len(out)}")
+truncated = [
+    f"{v['sheet']!r} -> {k} (from the Name cell {v['name']!r})"
+    for k, v in out.items()
+    if len(v["sheet"]) >= 30 and k[1:] not in v["sheet"]
+]
+if truncated:
+    print("tab names cut short by Excel; admission number taken from the Name cell:")
+    for t in truncated:
+        print("   ", t)
+
+print(f"sheets with usable {MONTH_NAME.capitalize()} day lines: {len(out)}")
 print(f"sum of their extra charges: Rs {sum(v['total'] for v in out.values()):,.2f}")
 print(f"skipped: {len(skipped)}")
 for s in skipped[:12]:
